@@ -1,0 +1,10 @@
+"Metric","Value"
+"Total samples",34
+"Patient pairs",17
+"Genes tested",18405
+"Genome-wide significant genes",0
+"Significant immunotherapy targets",1
+"GSEA pathways tested",50
+"Significant GSEA pathways",30
+"CAMERA pathways tested",50
+"Significant CAMERA pathways",0

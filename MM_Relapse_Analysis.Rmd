@@ -1,0 +1,921 @@
+---
+title: "Transcriptomic Analysis of Multiple Myeloma Relapse"
+author: "Ethan Lin"
+date: "2026-12-20"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+library(GEOquery)
+library(limma)
+library(ggplot2)
+```
+
+## Data Acquisition
+
+```{r data_acquisition}
+# Download gene expression data from NCBI GEO
+gse <- getGEO("GSE77539", GSEMatrix = TRUE)
+
+# Extract the ExpressionSet
+eset <- gse[[1]]
+
+# Extract expression matrix and sample metadata
+expr <- exprs(eset)
+metadata <- pData(eset)
+
+# Extract feature annotations
+annotation <- fData(eset)
+```
+## Initial Data Inspection
+
+```{r data_inspection}
+# Dimensions of the expression matrix
+dim(expr)
+
+# Dimensions of the sample metadata
+dim(metadata)
+
+# Preview expression values
+expr[1:5, 1:5]
+
+# Examine sample identifiers and disease status
+metadata[, c("title", "geo_accession")]
+
+# Examine expression distribution
+summary(as.vector(expr))
+
+# Examine available annotation fields
+colnames(annotation)
+```
+
+## Sample Metadata Preprocessing
+
+```{r extract_patient_pairs}
+# Extract patient pair identifiers
+metadata$patient_id <- sub(
+  ".*Pair ([0-9]+).*", "\\1", metadata$title
+)
+
+# Extract disease status
+metadata$condition <- ifelse(
+  grepl("Diagnosis", metadata$title),
+  "Diagnosis",
+  "Relapse"
+)
+
+# Convert variables to factors
+metadata$patient_id <- factor(metadata$patient_id)
+
+metadata$condition <- factor(
+  metadata$condition,
+  levels = c("Diagnosis", "Relapse")
+)
+
+# Inspect processed metadata
+print(metadata[, c("geo_accession", 
+                   "patient_id", "condition")])
+
+# Count samples per disease condition
+table(metadata$condition)
+
+# Verify matched patient pairs
+table(metadata$patient_id, metadata$condition)
+```
+## Data Quality Control
+
+```{r data_qc}
+# Check for missing expression values
+sum(is.na(expr))
+
+# Check for non-finite expression values
+sum(!is.finite(expr))
+
+# Check for duplicate feature identifiers
+sum(duplicated(rownames(expr)))
+
+# Verify expression matrix and metadata alignment
+identical(colnames(expr), rownames(metadata))
+
+# Verify expression matrix and annotation alignment
+identical(rownames(expr), rownames(annotation))
+```
+### Expression Distribution
+
+```{r qc_figure}
+# Assign colors based on disease status
+sample_colors <- ifelse(
+  metadata$condition == "Diagnosis",
+  "steelblue",
+  "tomato"
+)
+
+# Plot expression distributions
+boxplot(
+  expr,
+  col = sample_colors,
+  outline = FALSE,
+  las = 2,
+  cex.axis = 0.6,
+  main = "Expression Distribution Across Samples",
+  xlab = "Sample",
+  ylab = "Log2 Expression"
+)
+
+legend(
+  "topright",
+  legend = c("Diagnosis", "Relapse"),
+  fill = c("steelblue", "tomato"),
+  cex = 0.8
+)
+```
+## Principal Component Analysis
+
+```{r PCA_analysis}
+# Perform PCA across samples
+pca <- prcomp(
+  t(expr),
+  center = TRUE,
+  scale. = FALSE
+)
+
+# Calculate percentage of variance explained
+variance <- 100 * pca$sdev^2 / sum(pca$sdev^2)
+
+# Create a dataframe for visualization
+pca_df <- data.frame(
+  PC1 = pca$x[, 1],
+  PC2 = pca$x[, 2],
+  condition = metadata$condition,
+  patient_id = metadata$patient_id
+)
+
+# Display variance explained
+round(variance[1:5], 2)
+```
+
+```{r PCA_plot}
+ggplot(pca_df, aes(x = PC1, y = PC2)) +
+  geom_line(
+    aes(group = patient_id),
+    color = "gray70",
+    linewidth = 0.5
+  ) +
+  geom_point(
+    aes(color = condition),
+    size = 3
+  ) +
+  scale_color_manual(
+    values = c(
+      "Diagnosis" = "steelblue",
+      "Relapse" = "tomato"
+    )
+  ) +
+  labs(
+    title = "PCA of Multiple Myeloma Samples",
+    x = paste0("PC1 (", round(variance[1], 2), "%)"),
+    y = paste0("PC2 (", round(variance[2], 2), "%)"),
+    color = "Disease Status"
+  ) +
+  theme_bw()
+```
+## Gene Annotation and Filtering
+
+```{r gene_annotation}
+# Inspect available gene annotations
+head(annotation[, c("ID", "gene_assignment", "category")], 10)
+
+# Inspect annotation format
+head(annotation$gene_assignment, 20)
+
+# Count features by category
+table(annotation$category, useNA = "ifany")
+
+
+# Function to extract unambiguous gene annotations
+parse_gene <- function(x) {
+
+  missing <- c(symbol = NA_character_,
+               entrez = NA_character_)
+
+  if (is.na(x) || x == "---") {
+    return(missing)
+  }
+
+  # Separate transcript records
+  records <- strsplit(x, " /// ", fixed = TRUE)[[1]]
+
+  # Separate annotation fields
+  fields <- strsplit(records, " // ", fixed = TRUE)
+
+  if (any(lengths(fields) < 5)) {
+    return(missing)
+  }
+
+  # Extract unique gene symbols and Entrez IDs
+  symbols <- unique(trimws(sapply(fields, `[`, 2)))
+  entrez <- unique(trimws(sapply(fields, `[`, 5)))
+
+  # Retain only unambiguous gene mappings
+  if (length(symbols) != 1 ||
+      length(entrez) != 1 ||
+      symbols == "---" ||
+      symbols == "" ||
+      !grepl("^[0-9]+$", entrez)) {
+    return(missing)
+  }
+
+  c(symbol = symbols, entrez = entrez)
+}
+
+
+# Apply annotation parsing
+parsed <- t(vapply(
+  annotation$gene_assignment,
+  parse_gene,
+  FUN.VALUE = c(symbol = "", entrez = "")
+))
+
+annotation$gene_symbol <- parsed[, "symbol"]
+annotation$entrez_id <- parsed[, "entrez"]
+
+# Count successfully annotated features
+sum(!is.na(annotation$gene_symbol))
+
+
+# Retain main features with valid gene annotations
+keep <- annotation$category == "main" &
+        !is.na(annotation$gene_symbol) &
+        !is.na(annotation$entrez_id)
+
+keep[is.na(keep)] <- FALSE
+
+# Filter expression matrix and annotations
+expr_filtered <- expr[keep, ]
+annotation_filtered <- annotation[keep, ]
+
+# Compare dimensions before and after filtering
+dim(expr)
+dim(expr_filtered)
+
+# Count unique gene identifiers
+length(unique(annotation_filtered$entrez_id))
+
+# Count duplicate gene identifiers
+sum(duplicated(annotation_filtered$entrez_id))
+
+# Verify alignment after filtering
+identical(rownames(expr_filtered),
+          rownames(annotation_filtered))
+
+
+# Define immunotherapy target genes
+target_genes <- c(
+  "TNFRSF17",
+  "GPRC5D",
+  "FCRL5",
+  "SLAMF7",
+  "CD38"
+)
+
+# Extract target gene annotations
+target_annotation <- annotation_filtered[
+  annotation_filtered$gene_symbol %in% target_genes,
+  c("ID", "gene_symbol", "entrez_id", "category")
+]
+
+# Display target gene annotations
+print(target_annotation)
+
+# Check whether any target genes are missing
+setdiff(target_genes, target_annotation$gene_symbol)
+```
+
+## Gene-Level Expression Matrix
+
+```{r expression_matrix}
+# Average expression features sharing an Entrez gene ID
+expr_gene <- avereps(
+  expr_filtered,
+  ID = annotation_filtered$entrez_id
+)
+
+# Inspect dimensions of gene-level expression matrix
+dim(expr_gene)
+
+# Check for duplicate gene identifiers
+sum(duplicated(rownames(expr_gene)))
+
+# Check alignment with sample metadata
+identical(colnames(expr_gene), rownames(metadata))
+
+# Check for missing values
+sum(is.na(expr_gene))
+```
+## Paired Differential Expression Analysis
+
+```{r PDEA}
+# Construct paired experimental design
+design <- model.matrix(
+  ~ patient_id + condition,
+  data = metadata
+)
+
+# Inspect design matrix
+dim(design)
+colnames(design)
+
+# Verify that the model is full rank
+qr(design)$rank == ncol(design)
+
+# Fit linear models for each gene
+fit <- lmFit(expr_gene, design)
+
+# Apply empirical Bayes moderation
+fit <- eBayes(fit)
+
+# Extract differential expression results
+results <- topTable(
+  fit,
+  coef = "conditionRelapse",
+  number = Inf,
+  adjust.method = "BH",
+  sort.by = "P"
+)
+
+# Preview results
+head(results, 10)
+```
+### Gene Symbol Mapping
+	
+```{r gene_symbol_addition}
+# Add Entrez gene identifiers
+results$entrez_id <- rownames(results)
+
+# Construct a gene symbol lookup
+symbol_lookup <- tapply(
+  annotation_filtered$gene_symbol,
+  annotation_filtered$entrez_id,
+  function(x) paste(sort(unique(x)), collapse = ";")
+)
+
+# Add gene symbols
+results$gene_symbol <- unname(
+  symbol_lookup[results$entrez_id]
+)
+
+# Preview annotated results
+head(results[, c(
+  "gene_symbol",
+  "entrez_id",
+  "logFC",
+  "P.Value",
+  "adj.P.Val"
+)], 10)
+```
+
+### Differential Expression Summary
+
+```{r summ_sig_genes}
+# Apply adjusted p-value threshold
+significant <- results[results$adj.P.Val < 0.05, ]
+
+# Count significant genes
+nrow(significant)
+
+# Count upregulated genes at relapse
+sum(significant$logFC > 0)
+
+# Count downregulated genes at relapse
+sum(significant$logFC < 0)
+
+# Count significant genes with at least twofold change
+sum(
+  results$adj.P.Val < 0.05 &
+  abs(results$logFC) >= 1
+)
+```
+## Immunotherapy Target Gene Analysis
+
+```{r immuno_targs}
+# Extract differential expression results for target genes
+target_results <- results[
+  match(target_annotation$entrez_id, results$entrez_id),
+  c("gene_symbol", "entrez_id", "logFC",
+    "P.Value", "adj.P.Val")
+]
+
+# Adjust p-values within our predefined five-gene panel
+target_results$panel_FDR <- p.adjust(
+  target_results$P.Value,
+  method = "BH"
+)
+
+# Calculate linear fold change
+target_results$fold_change <- 2^target_results$logFC
+
+# Display immunotherapy target results
+print(target_results)
+```
+
+## Immunotherapy Target Gene Visualization
+
+```{r immuno_vis}
+# Extract expression profiles for target genes
+target_expr <- expr_gene[
+  target_annotation$entrez_id, ,
+  drop = FALSE
+]
+
+# Create a long-format dataframe
+target_df <- do.call(rbind, lapply(
+  seq_len(nrow(target_annotation)),
+  function(i) {
+    data.frame(
+      gene = target_annotation$gene_symbol[i],
+      expression = as.numeric(target_expr[i, ]),
+      patient_id = metadata$patient_id,
+      condition = metadata$condition
+    )
+  }
+))
+
+# Set gene display order
+target_df$gene <- factor(
+  target_df$gene,
+  levels = target_genes
+)
+
+# Generate paired expression plots
+ggplot(target_df,
+       aes(x = condition, y = expression)) +
+  geom_line(
+    aes(group = patient_id),
+    color = "gray65",
+    alpha = 0.7
+  ) +
+  geom_point(
+    aes(color = condition),
+    size = 2.5
+  ) +
+  facet_wrap(~ gene, scales = "free_y", ncol = 3) +
+  scale_color_manual(
+    values = c(
+      "Diagnosis" = "steelblue",
+      "Relapse" = "tomato"
+    )
+  ) +
+  labs(
+    title = "Immunotherapy Target Expression",
+    subtitle = "Matched diagnosis and relapse samples",
+    x = NULL,
+    y = "Log2 Expression",
+    color = "Disease Status"
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```
+
+## Volcano Plot
+
+```{r volc_plot}
+# Prepare differential expression results
+volcano_df <- results
+
+# Classify genes by genome-wide significance
+volcano_df$status <- ifelse(
+  volcano_df$adj.P.Val < 0.05,
+  "Significant",
+  "Not significant"
+)
+
+# Select immunotherapy target genes for labeling
+target_labels <- volcano_df[
+  volcano_df$entrez_id %in% target_annotation$entrez_id,
+]
+
+# Generate volcano plot
+ggplot(volcano_df, aes(x = logFC, y = -log10(P.Value))) +
+  geom_point(
+    aes(color = status),
+    alpha = 0.4,
+    size = 1.2
+  ) +
+  geom_point(
+    data = target_labels,
+    color = "steelblue",
+    size = 3
+  ) +
+  geom_text(
+    data = target_labels,
+    aes(label = gene_symbol),
+    color = "steelblue",
+    vjust = -1,
+    size = 3,
+    check_overlap = TRUE
+  ) +
+  geom_vline(
+    xintercept = c(-1, 1),
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  scale_color_manual(
+    values = c(
+      "Not significant" = "gray65",
+      "Significant" = "tomato"
+    )
+  ) +
+  labs(
+    title = "Differential Gene Expression at Relapse",
+    subtitle = "Paired limma analysis of 18,405 genes",
+    x = "Log2 Fold Change (Relapse vs. Diagnosis)",
+    y = "-Log10 Raw P-value",
+    color = "Genome-wide FDR"
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```
+
+## Immunotherapy Target Effect Sizes
+
+```{r generate_cis}
+# Extract results with 95% confidence intervals
+results_ci <- topTable(
+  fit,
+  coef = "conditionRelapse",
+  number = Inf,
+  confint = 0.95,
+  adjust.method = "BH",
+  sort.by = "P"
+)
+
+# Add Entrez identifiers
+results_ci$entrez_id <- rownames(results_ci)
+
+# Match confidence intervals to target genes
+target_ci <- target_results
+
+idx <- match(
+  target_ci$entrez_id,
+  results_ci$entrez_id
+)
+
+target_ci$CI.L <- results_ci$CI.L[idx]
+target_ci$CI.R <- results_ci$CI.R[idx]
+
+# Classify panel-level significance
+target_ci$status <- ifelse(
+  target_ci$panel_FDR < 0.05,
+  "Significant",
+  "Not significant"
+)
+
+# Display target gene statistics
+print(target_ci)
+```
+
+```{r forest_plot}
+ggplot(
+  target_ci,
+  aes(
+    x = logFC,
+    y = reorder(gene_symbol, logFC),
+    color = status
+  )
+) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_errorbar(
+    aes(xmin = CI.L, xmax = CI.R),
+    orientation = "y",
+    width = 0.15,
+    linewidth = 0.8
+  ) +
+  geom_point(size = 3.5) +
+  scale_color_manual(
+    values = c(
+      "Significant" = "tomato",
+      "Not significant" = "steelblue"
+    )
+  ) +
+  labs(
+    title = "Immunotherapy Target Gene Effect Sizes",
+    subtitle = "Paired expression changes with 95% confidence intervals",
+    x = "Log2 Fold Change (Relapse vs. Diagnosis)",
+    y = "Target Gene",
+    color = "Panel FDR"
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```
+
+## Top-Ranked Gene Expression Heatmap
+
+```{r heavy_hitters}
+# Select top 20 genes ranked by raw p-value
+top20 <- head(results[order(results$P.Value), ], 20)
+
+# Extract expression profiles
+heatmap_expr <- expr_gene[
+  top20$entrez_id, ,
+  drop = FALSE
+]
+
+# Assign gene symbols as row labels
+rownames(heatmap_expr) <- make.unique(
+  top20$gene_symbol
+)
+
+# Standardize expression across samples for each gene
+heatmap_z <- t(scale(t(heatmap_expr)))
+
+# Define sample colors
+sample_colors <- ifelse(
+  metadata$condition == "Diagnosis",
+  "steelblue",
+  "tomato"
+)
+
+# Define heatmap color palette
+heatmap_colors <- colorRampPalette(
+  c("navy", "white", "firebrick3")
+)(100)
+
+# Generate heatmap
+heatmap(
+  heatmap_z,
+  scale = "none",
+  col = heatmap_colors,
+  ColSideColors = sample_colors,
+  labCol = paste0(
+    "P", metadata$patient_id, "_",
+    ifelse(metadata$condition == "Diagnosis", "D", "R")
+  ),
+  margins = c(7, 8),
+  cexRow = 0.8,
+  cexCol = 0.7,
+  main = "Top 20 Ranked Genes: Diagnosis vs. Relapse"
+)
+```
+
+## Gene Set Enrichment Analysis
+
+```{r ranked_genes}
+library(fgsea)
+
+# Rank genes using moderated t-statistics
+gene_ranks <- results$t
+
+# Assign Entrez gene identifiers
+names(gene_ranks) <- results$entrez_id
+
+# Remove non-finite statistics
+gene_ranks <- gene_ranks[is.finite(gene_ranks)]
+
+# Sort from positive to negative
+gene_ranks <- sort(gene_ranks, decreasing = TRUE)
+
+# Inspect ranked genes
+length(gene_ranks)
+head(gene_ranks)
+tail(gene_ranks)
+```
+
+```{r gene_directory}
+# Create data directory
+dir.create("data", showWarnings = FALSE)
+
+# Download Hallmark gene sets
+gmt_url <- paste0(
+  "https://data.broadinstitute.org/",
+  "gsea-msigdb/msigdb/release/2025.1.Hs/",
+  "h.all.v2025.1.Hs.entrez.gmt"
+)
+
+gmt_file <- "data/h.all.v2025.1.Hs.entrez.gmt"
+
+if (!file.exists(gmt_file)) {
+  download.file(gmt_url, gmt_file, mode = "wb")
+}
+
+# Load gene sets
+pathways <- gmtPathways(gmt_file)
+
+# Inspect gene sets
+length(pathways)
+head(names(pathways))
+```
+
+```{r GSEA}
+# Set seed for reproducibility
+set.seed(42)
+
+# Perform ranked gene set enrichment analysis
+gsea_results <- fgseaMultilevel(
+  pathways = pathways,
+  stats = gene_ranks,
+  minSize = 15,
+  maxSize = 500,
+  nproc = 1
+)
+
+# Sort by adjusted p-value
+gsea_results <- as.data.frame(gsea_results)
+
+gsea_results <- gsea_results[
+  order(gsea_results$padj),
+]
+
+# Display top 15 pathways
+head(gsea_results[, c(
+  "pathway", "NES", "pval", "padj", "size"
+)], 15)
+
+# Count significant pathways
+sum(gsea_results$padj < 0.05, na.rm = TRUE)
+```
+
+
+## CAMERA Sensitivity Analysis
+
+```{r sensitivity_analysis}
+# Convert Hallmark gene sets into matrix row indices
+pathway_indices <- ids2indices(
+  pathways,
+  rownames(expr_gene)
+)
+
+# Retain the same gene set size range used in GSEA
+pathway_indices <- pathway_indices[
+  lengths(pathway_indices) >= 15 &
+  lengths(pathway_indices) <= 500
+]
+
+# Perform correlation-adjusted pathway analysis
+camera_results <- camera(
+  expr_gene,
+  index = pathway_indices,
+  design = design,
+  contrast = which(
+    colnames(design) == "conditionRelapse"
+  ),
+  inter.gene.cor = NA
+)
+
+# Display top pathways
+head(camera_results, 15)
+
+# Count significant pathways
+sum(camera_results$FDR < 0.05)
+```
+
+## Pathway Enrichment Visualization
+
+```{r gsea_visualization}
+# Select top 15 pathways by adjusted p-value
+gsea_plot_df <- head(gsea_results, 15)
+
+# Clean pathway names
+gsea_plot_df$pathway_name <- gsub(
+  "_", " ",
+  sub("^HALLMARK_", "", gsea_plot_df$pathway)
+)
+
+# Classify direction of enrichment
+gsea_plot_df$direction <- ifelse(
+  gsea_plot_df$NES > 0,
+  "Positive enrichment",
+  "Negative enrichment"
+)
+
+# Generate enrichment bar plot
+ggplot(
+  gsea_plot_df,
+  aes(
+    x = NES,
+    y = reorder(pathway_name, NES),
+    fill = direction
+  )
+) +
+  geom_col(width = 0.7) +
+  geom_vline(
+    xintercept = 0,
+    color = "gray50"
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Positive enrichment" = "tomato",
+      "Negative enrichment" = "steelblue"
+    )
+  ) +
+  labs(
+    title = "Hallmark Gene Set Enrichment Analysis",
+    subtitle = "Top 15 pathways ranked by adjusted p-value",
+    x = "Normalized Enrichment Score",
+    y = NULL,
+    fill = "Enrichment"
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```
+## Results Export and Reproducibility
+
+```{r export}
+# Create results directory
+dir.create("results", showWarnings = FALSE)
+
+# Export genome-wide differential expression results
+write.csv(
+  results,
+  "results/differential_expression.csv",
+  row.names = FALSE
+)
+
+# Export immunotherapy target results
+write.csv(
+  target_ci,
+  "results/immunotherapy_targets.csv",
+  row.names = FALSE
+)
+
+# Export processed sample metadata
+write.csv(
+  metadata,
+  "results/sample_metadata.csv",
+  row.names = FALSE
+)
+
+# Prepare GSEA results for CSV export
+gsea_export <- gsea_results
+
+gsea_export$leadingEdge <- vapply(
+  gsea_export$leadingEdge,
+  function(x) paste(x, collapse = ";"),
+  character(1)
+)
+
+write.csv(
+  gsea_export,
+  "results/hallmark_gsea.csv",
+  row.names = FALSE
+)
+
+# Export CAMERA sensitivity analysis
+camera_export <- camera_results
+camera_export$pathway <- rownames(camera_results)
+
+write.csv(
+  camera_export,
+  "results/camera_pathways.csv",
+  row.names = FALSE
+)
+
+# Summarize final analysis results
+analysis_summary <- data.frame(
+  Metric = c(
+    "Total samples",
+    "Patient pairs",
+    "Genes tested",
+    "Genome-wide significant genes",
+    "Significant immunotherapy targets",
+    "GSEA pathways tested",
+    "Significant GSEA pathways",
+    "CAMERA pathways tested",
+    "Significant CAMERA pathways"
+  ),
+  Value = c(
+    ncol(expr_gene),
+    length(unique(metadata$patient_id)),
+    nrow(expr_gene),
+    sum(results$adj.P.Val < 0.05, na.rm = TRUE),
+    sum(target_ci$panel_FDR < 0.05, na.rm = TRUE),
+    nrow(gsea_results),
+    sum(gsea_results$padj < 0.05, na.rm = TRUE),
+    nrow(camera_results),
+    sum(camera_results$FDR < 0.05, na.rm = TRUE)
+  )
+)
+
+print(analysis_summary)
+
+write.csv(
+  analysis_summary,
+  "results/analysis_summary.csv",
+  row.names = FALSE
+)
+
+# Record software versions and computing environment
+capture.output(
+  sessionInfo(),
+  file = "results/session_info.txt"
+)
+
+sessionInfo()
+```
