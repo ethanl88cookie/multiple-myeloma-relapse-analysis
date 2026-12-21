@@ -44,6 +44,22 @@ These findings are exploratory and require independent experimental validation.
 - ggplot2 4.0.3
 - fgsea 1.30.0
 - rmarkdown 2.31
+  
+## Installation
+
+The analysis was performed using R 4.4.1.
+
+Install the required packages in R:
+
+```r
+install.packages(c("BiocManager", "ggplot2", "rmarkdown"))
+
+BiocManager::install(
+  c("GEOquery", "limma", "fgsea"),
+  ask = FALSE,
+  update = FALSE
+)
+```
 
 ## Running the Analysis
 
