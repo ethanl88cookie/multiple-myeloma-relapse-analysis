@@ -75,4 +75,4 @@ The pipeline automatically retrieves the public gene expression dataset and Hall
 
 ## Reproducibility
 
-A Dockerfile is provided as a reproducible environment specification. Exact package versions from the original analysis are documented in results/session_info.txt.
+A Dockerfile is provided as a reproducible environment specification. Exact package versions from the original analysis are documented in results/session_info.txt. The workflow was successfully executed in Docker using WSL2 and reproduced all nine summary metrics from the original RStudio analysis.
